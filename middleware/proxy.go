@@ -48,6 +48,13 @@ type ProxyConfig struct {
 	// only called when the request to the target fails, or an internal error in the Proxy
 	// middleware has occurred. Successful requests that return a non-200 response code cannot
 	// be retried.
+	//
+	// The middleware additionally enforces a replay-safety boundary that the filter cannot
+	// override: a request is never retried after the client has disconnected (the failure is
+	// reported with StatusCodeContextCanceled, 499), and a request whose body is a
+	// one-shot stream without http.Request.GetBody is not retried once the failed attempt has
+	// consumed it, because resending would forward a truncated or empty body. Bodies that
+	// provide GetBody are rewound before a retry so the next target receives the full payload.
 	RetryFilter func(c *echo.Context, e error) bool
 
 	// ErrorHandler defines a function which can be used to return custom errors from
@@ -312,6 +319,7 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 			req.Header.Del("Forwarded")
 
 			retries := config.RetryCount
+			attempt := 0
 			for {
 				tgt, err := config.Balancer.Next(c)
 				if err != nil {
@@ -334,6 +342,15 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 				// that Balancer may have replaced with c.SetRequest.
 				req = c.Request()
 
+				if attempt > 0 {
+					// The previous attempt already read the request body while copying it to the
+					// upstream. Rewind bodies that provide GetBody so a retry forwards the complete
+					// payload. Streaming bodies without GetBody cannot be rewound; the retry gate
+					// below stops the loop for those instead of resending a truncated/empty body.
+					rewindProxyRequestBody(req)
+				}
+				attempt++
+
 				// ReverseProxy validates upgrades and closes both sides when a tunnel ends.
 				proxyHTTP(c, tgt, config, clientIP, scheme).ServeHTTP(res, req)
 
@@ -343,6 +360,15 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 				}
 
 				retry := retries > 0 && config.RetryFilter(c, err)
+				if retry && !proxyRetryAllowed(req, err) {
+					// The failure is terminal for this request: either the client has already
+					// disconnected (there is no one left to receive a retried response and further
+					// attempts only copy the body and occupy upstream connections), or the request
+					// body is a one-shot stream that the failed attempt consumed, so it cannot be
+					// replayed safely. Stop copying/retrying and return the original error through
+					// ErrorHandler; the error code and body format are unchanged.
+					retry = false
+				}
 				if !retry {
 					return config.ErrorHandler(c, err)
 				}
@@ -359,6 +385,77 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 // various well-known HTTP clients and server implement this HTTP code we use
 // 499 too instead of the more problematic 5xx, which does not allow to detect this situation
 const StatusCodeContextCanceled = 499
+
+// proxyRetryAllowed reports whether a failed proxied request may safely be
+// sent to another ProxyTarget.
+//
+// A request is not retryable when the client has disconnected: its context is
+// canceled (or the proxy classified the failure as StatusCodeContextCanceled),
+// so any retried response could not be delivered and the loop would only keep
+// copying the request body and consuming upstream connections.
+//
+// A request with a body is retryable only when the body can be replayed. The
+// first attempt streams the body into the upstream connection and may consume
+// it entirely; resending a one-shot body (incoming server requests have no
+// GetBody) forwards a truncated or empty payload and can fail the transport's
+// Content-Length accounting. Requests without a body, or bodies that provide
+// GetBody (for example requests built with http.NewRequest over in-memory
+// readers), are safe to retry; rewindProxyRequestBody restores such bodies
+// before the next attempt.
+func proxyRetryAllowed(req *http.Request, err error) bool {
+	if proxyClientDisconnected(req, err) {
+		return false
+	}
+	return proxyRequestReplayable(req)
+}
+
+// proxyClientDisconnected reports whether the failure was caused by the client
+// closing the connection or canceling the request context. The proxy
+// ErrorHandler maps context cancellation to StatusCodeContextCanceled (499);
+// inspecting the request context also catches disconnects whose body/transport
+// read error is wrapped as a generic upstream error.
+func proxyClientDisconnected(req *http.Request, err error) bool {
+	if req != nil {
+		if ctx := req.Context(); ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return true
+		}
+	}
+	if err != nil {
+		var httpErr *echo.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Code == StatusCodeContextCanceled {
+			return true
+		}
+		if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "operation was canceled") {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyRequestReplayable reports whether the request body can be sent again.
+func proxyRequestReplayable(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 {
+		return true
+	}
+	return req.GetBody != nil
+}
+
+// rewindProxyRequestBody restores a replayable request body before a retry so
+// the next target receives the complete payload instead of the stream left
+// after the previous attempt copied it.
+func rewindProxyRequestBody(req *http.Request) {
+	if req == nil || req.GetBody == nil {
+		return
+	}
+	body, err := req.GetBody()
+	if err != nil || body == nil {
+		return
+	}
+	req.Body = body
+}
 
 func proxyHTTP(c *echo.Context, tgt *ProxyTarget, config ProxyConfig, clientIP, scheme string) http.Handler {
 	// The HTTP transport also handles WebSocket upgrades. Normalize WebSocket
