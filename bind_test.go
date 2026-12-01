@@ -853,6 +853,10 @@ func TestDefaultBinder_BindToStructFromMixedSources(t *testing.T) {
 	// tests to check binding behaviour when multiple sources (path params, query params and request body) are in use
 	// binding is done in steps and one source could overwrite previous source bound data
 	// these tests are to document this behaviour and detect further possible regressions when bind implementation is changed
+	//
+	// Failed Bind calls are atomic: all sources are bound into a staging copy and committed only on
+	// success, so the "nok" cases assert the caller's target stays at its zero value instead of
+	// retaining values from earlier sources.
 
 	type Opts struct {
 		Node string `json:"node" form:"node" query:"node" param:"node"`
@@ -927,28 +931,34 @@ func TestDefaultBinder_BindToStructFromMixedSources(t *testing.T) {
 			expect:       &Opts{ID: 1, Node: "zzz"}, // field value from content has higher priority
 		},
 		{
-			name:         "nok, POST body bind failure",
+			name:         "nok, POST body bind failure is atomic and leaves target at zero",
 			givenMethod:  http.MethodPost,
 			givenURL:     "/api/real_node/endpoint?node=xxx",
 			givenContent: strings.NewReader(`{`),
-			expect:       &Opts{ID: 0, Node: "node_from_path"}, // query binding has already modified bind target
-			expectError:  "code=400, message=Bad Request, err=unexpected end of JSON input",
+			// Bind is an atomic phase: the path-bound Node is staged but never
+			// committed when the JSON body fails, so the caller's zero target stays zero.
+			expect:      &Opts{},
+			expectError: "code=400, message=Bad Request, err=unexpected end of JSON input",
 		},
 		{
-			name:         "nok, GET with body bind failure when types are not convertible",
+			name:         "nok, GET query conversion failure is atomic and leaves target at zero",
 			givenMethod:  http.MethodGet,
 			givenURL:     "/api/real_node/endpoint?id=nope",
 			givenContent: strings.NewReader(`{"id": 1, "node": "zzz"}`),
-			expect:       &Opts{ID: 0, Node: "node_from_path"}, // path params binding has already modified bind target
-			expectError:  `code=400, message=Bad Request, err=id: strconv.ParseInt: parsing "nope": invalid syntax`,
+			// The path-bound Node and the failed query value are both staged only;
+			// the conversion error aborts Bind and the zero target is untouched.
+			expect:      &Opts{},
+			expectError: `code=400, message=Bad Request, err=id: strconv.ParseInt: parsing "nope": invalid syntax`,
 		},
 		{
-			name:         "nok, GET body bind failure - trying to bind json array to struct",
+			name:         "nok, GET body bind failure - trying to bind json array to struct is atomic",
 			givenMethod:  http.MethodGet,
 			givenURL:     "/api/real_node/endpoint?node=xxx",
 			givenContent: strings.NewReader(`[{"id": 1}]`),
-			expect:       &Opts{ID: 0, Node: "xxx"}, // query binding has already modified bind target
-			expectError:  `code=400, message=Bad Request, err=json: cannot unmarshal array into Go value of type echo.Opts`,
+			// Path/query values were bound into the stage but the JSON array cannot
+			// decode into the struct; nothing is committed to the caller's target.
+			expect:      &Opts{},
+			expectError: `code=400, message=Bad Request, err=json: cannot unmarshal array into Go value of type echo.Opts`,
 		},
 		{ // query param is ignored as we do not know where exactly to bind it in slice
 			name:             "ok, GET bind to struct slice, ignore query param",

@@ -134,7 +134,128 @@ func BindHeaders(c *Context, target any) error {
 // Bind implements the `Binder#Bind` function.
 // Binding is done in following order: 1) path params; 2) query params; 3) request body. Each step COULD override previous
 // step bound values. For single source binding use their own methods BindBody, BindQueryParams, BindPathValues.
+//
+// One Bind is an atomic phase: all sources are bound into a private copy of target that starts from
+// the caller's current value (so values pre-set as defaults are preserved), and the copy is committed
+// back to target only after every stage succeeds. If any stage or field fails, target is left exactly
+// as the caller passed it; a zero-value command therefore stays zero. All collected failures carry
+// their field path and source: when more than one failure is collected Bind returns a *BindErrors
+// aggregate; a single failure keeps the historical *HTTPError wrapping and error text.
 func (b *DefaultBinder) Bind(c *Context, target any) error {
+	if target == nil {
+		return bindLegacyBind(c, target)
+	}
+
+	stage, commit := newBindStage(target)
+	coll := &bindCollector{}
+	req := c.Request()
+
+	// Stage 1: path params.
+	pathParams := make(map[string][]string, len(c.PathValues()))
+	for _, param := range c.PathValues() {
+		pathParams[param.Name] = []string{param.Value}
+	}
+	bindDataCollect(stage, pathParams, BindSourceParam, nil, coll, "")
+
+	// Stage 2: query params. Only bind query for GET/DELETE/HEAD/QUERY to avoid unexpected behavior
+	// with destination struct binding from body (see bindPathAndQuery for the history of this rule).
+	// As in bindPathAndQuery, a path failure skips the query stage.
+	if !coll.hasFailures() && queryParamsBound(req.Method) {
+		// For example a request URL `&id=1&lang=en` with body `{"id":100,"lang":"de"}` would lead to
+		// precedence issues. The HTTP method check restores pre-v4.1.11 behavior (see issue #1670).
+		bindDataCollect(stage, c.QueryParams(), BindSourceQuery, nil, coll, "")
+	}
+
+	// Preserve the historical errUnsupportedBindMapValue control flow from the old Bind:
+	// map destinations with an unsupported element type can still be satisfied by a JSON/XML
+	// body, whereas empty bodies and form bodies return the map binding error as-is.
+	if coll.hasFailures() && coll.isUnsupportedMap() {
+		if req.ContentLength == 0 || isFormBindMediaType(bindBodyMediaType(req)) {
+			return coll.finish()
+		}
+		// Falling through to the body discards the path/query map error, exactly as the legacy
+		// Bind discarded bindPathAndQuery's error when it called BindBody.
+		coll.reset()
+	}
+
+	// Stage 3: request body. Stages are all collected into the same report so one Bind aggregates
+	// every field path and source; the stage copy is discarded unless the whole Bind succeeds.
+	bindBodyCollect(c, stage, coll)
+	if coll.hasFailures() {
+		return coll.finish()
+	}
+
+	commit()
+	return nil
+}
+
+// newBindStage creates a private, settable copy of the value pointed to by target and a commit
+// function that copies the staged value back into target. Binding writes only touch the stage, so a
+// failed Bind cannot partially mutate the caller's destination. The copy starts from the current
+// target value so caller-provided defaults survive a successful bind.
+func newBindStage(target any) (stage any, commit func()) {
+	tv := reflect.ValueOf(target)
+	typ := tv.Type().Elem()
+	shadow := reflect.New(typ)
+	shadow.Elem().Set(tv.Elem())
+	return shadow.Interface(), func() {
+		tv.Elem().Set(shadow.Elem())
+	}
+}
+
+func queryParamsBound(method string) bool {
+	return method == http.MethodGet || method == http.MethodDelete || method == http.MethodHead || method == QUERY
+}
+
+func isFormBindMediaType(mediaType string) bool {
+	return mediaType == MIMEApplicationForm || mediaType == MIMEMultipartForm
+}
+
+// bindBodyCollect mirrors BindBody's content-type dispatch but binds into the atomic stage and
+// records failures in coll (aggregate mode) instead of returning the first one.
+func bindBodyCollect(c *Context, target any, coll *bindCollector) {
+	req := c.Request()
+	if req.ContentLength == 0 {
+		return
+	}
+
+	switch bindBodyMediaType(req) {
+	case MIMEApplicationJSON:
+		if err := c.Echo().JSONSerializer.Deserialize(c, target); err != nil {
+			topErr := wrapBindBodyError(err)
+			coll.addStage(BindSourceJSON, "", nil, err, topErr)
+		}
+	case MIMEApplicationXML, MIMETextXML:
+		if err := xml.NewDecoder(req.Body).Decode(target); err != nil {
+			topErr := wrapBindBodyError(err)
+			coll.addStage(BindSourceXML, "", nil, err, topErr)
+		}
+	case MIMEApplicationForm:
+		params, err := c.FormValues()
+		if err != nil {
+			topErr := wrapBindBodyError(err)
+			coll.addStage(BindSourceForm, "", nil, err, topErr)
+			return
+		}
+		bindDataCollect(target, params, BindSourceForm, nil, coll, "")
+	case MIMEMultipartForm:
+		params, err := c.MultipartForm()
+		if err != nil {
+			topErr := wrapBindBodyError(err)
+			coll.addStage(BindSourceForm, "", nil, err, topErr)
+			return
+		}
+		bindDataCollect(target, params.Value, BindSourceForm, params.File, coll, "")
+	default:
+		httpErr := &HTTPError{Code: http.StatusUnsupportedMediaType}
+		coll.addStage("", "", nil, httpErr, httpErr)
+	}
+}
+
+// bindLegacyBind is the pre-atomic DefaultBinder.Bind implementation. It is only used for a nil
+// target, where there is no destination value to stage; all normal binding goes through the atomic
+// Bind above.
+func bindLegacyBind(c *Context, target any) error {
 	if err := bindPathAndQuery(c, target); err != nil {
 		req := c.Request()
 		if !errors.Is(err, errUnsupportedBindMapValue) || req.ContentLength == 0 {
@@ -157,8 +278,7 @@ func bindPathAndQuery(c *Context, target any) error {
 	// Only bind query parameters for GET/DELETE/HEAD/QUERY to avoid unexpected behavior with destination struct binding from body.
 	// For example a request URL `&id=1&lang=en` with body `{"id":100,"lang":"de"}` would lead to precedence issues.
 	// The HTTP method check restores pre-v4.1.11 behavior to avoid these problems (see issue #1670)
-	method := c.Request().Method
-	if method == http.MethodGet || method == http.MethodDelete || method == http.MethodHead || method == QUERY {
+	if queryParamsBound(c.Request().Method) {
 		return BindQueryParams(c, target)
 	}
 	return nil
@@ -170,6 +290,7 @@ func bindPathAndQuery(c *Context, target any) error {
 // is cached here; per-request, per-instance reflect.Value operations still happen in bindData.
 type bindFieldMeta struct {
 	index int // field index within the struct
+	name  string
 	// fieldKind is the DECLARED field kind (typeField.Type.Kind()), used only for unmarshal dispatch.
 	// It is intentionally not the post-anonymous-pointer-deref live kind; bindData computes that
 	// separately as structFieldKind where needed.
@@ -218,6 +339,7 @@ func bindMetaFor(typ reflect.Type) *bindStructMeta {
 		f := typ.Field(i)
 		meta.fields[i] = bindFieldMeta{
 			index:     i,
+			name:      f.Name,
 			anonymous: f.Anonymous,
 			fieldKind: f.Type.Kind(),
 			formatTag: f.Tag.Get("format"),
@@ -233,6 +355,51 @@ func bindMetaFor(typ reflect.Type) *bindStructMeta {
 
 // bindData will bind data ONLY fields in destination struct that have EXPLICIT tag
 func bindData(destination any, data map[string][]string, tag string, dataFiles map[string][]*multipart.FileHeader) error {
+	return bindDataCollect(destination, data, tag, dataFiles, nil, "")
+}
+
+// reportFieldBindError handles a per-field conversion/unmarshalling error at one
+// of the bind loop's error sites. In legacy mode (coll == nil) it returns the
+// historical field-prefixed error so the caller aborts exactly as before. In
+// collecting mode it records a structured BindFieldError (with the dotted field
+// path and source) and returns nil so the loop continues and later field errors
+// are aggregated.
+func reportFieldBindError(coll *bindCollector, tag, pathPrefix, fieldName string, values []string, cause error) error {
+	legacy := fmt.Errorf("%s: %w", fieldName, cause)
+	if coll == nil {
+		return legacy
+	}
+	coll.addField(tag, joinBindPath(pathPrefix, fieldName), values, cause, legacy)
+	return nil
+}
+
+// reportRawBindError handles bindData errors that historically had no field
+// prefix (unsupported map element type, non-struct destination, anonymous-tag
+// misuse, unsupported multipart.FileHeader field type). In legacy mode the raw
+// error is returned to abort; in collecting mode it is recorded and nil is
+// returned so the caller can continue.
+func reportRawBindError(coll *bindCollector, tag, pathPrefix, fieldName string, cause error) error {
+	if coll == nil {
+		return cause
+	}
+	path := fieldName
+	if path != "" {
+		path = joinBindPath(pathPrefix, path)
+	}
+	// Raw sites historically returned the error WITHOUT a field prefix, so the
+	// single-failure compatibility return wraps bindErr (the raw cause), not the
+	// structured entry whose Error() would add the field path.
+	coll.add(&BindFieldError{Source: tag, Field: path, Err: cause}, cause, nil)
+	return nil
+}
+
+// bindDataCollect is the binding loop. When coll is nil it preserves the
+// historical stop-at-first-error behavior and error wrapping exactly. When
+// coll is non-nil (the atomic DefaultBinder.Bind path), every failure is
+// recorded in the collector and the loop continues so one Bind aggregates all
+// field paths and sources. pathPrefix is the dotted path of enclosing untagged
+// nested struct fields.
+func bindDataCollect(destination any, data map[string][]string, tag string, dataFiles map[string][]*multipart.FileHeader, coll *bindCollector, pathPrefix string) error {
 	if destination == nil || (len(data) == 0 && len(dataFiles) == 0) {
 		return nil
 	}
@@ -251,7 +418,10 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 		stringType := reflect.TypeFor[string]()
 		bindsSlice := elemType.Kind() == reflect.Slice && reflect.TypeFor[[]string]().AssignableTo(elemType)
 		if !bindsSlice && !stringType.AssignableTo(elemType) {
-			return errUnsupportedBindMapValue
+			if err := reportRawBindError(coll, tag, "", "", errUnsupportedBindMapValue); err != nil {
+				return err
+			}
+			return nil
 		}
 		if val.IsNil() {
 			val.Set(reflect.MakeMap(typ))
@@ -282,7 +452,11 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 			// incompatible type, data is probably to be found in the body
 			return nil
 		}
-		return errors.New("binding element must be a struct")
+		rawErr := errors.New("binding element must be a struct")
+		if err := reportRawBindError(coll, tag, "", "", rawErr); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	meta := bindMetaFor(typ)
@@ -301,14 +475,18 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 		inputFieldName := fm.tagName(tag)
 		if fm.anonymous && structFieldKind == reflect.Struct && inputFieldName != "" {
 			// if anonymous struct with query/param/form tags, report an error
-			return errors.New("query/param/form tags are not allowed with anonymous struct field")
+			rawErr := errors.New("query/param/form tags are not allowed with anonymous struct field")
+			if err := reportRawBindError(coll, tag, pathPrefix, fm.name, rawErr); err != nil {
+				return err
+			}
+			continue
 		}
 
 		if inputFieldName == "" {
 			// If tag is nil, we inspect if the field is a not BindUnmarshaler struct and try to bind data into it (might contain fields with tags).
 			// structs that implement BindUnmarshaler are bound only when they have explicit tag
 			if _, ok := structField.Addr().Interface().(BindUnmarshaler); !ok && structFieldKind == reflect.Struct {
-				if err := bindData(structField.Addr().Interface(), data, tag, dataFiles); err != nil {
+				if err := bindDataCollect(structField.Addr().Interface(), data, tag, dataFiles, coll, joinBindPath(pathPrefix, fm.name)); err != nil {
 					return err
 				}
 			}
@@ -318,7 +496,10 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 
 		if hasFiles {
 			if ok, err := isFieldMultipartFile(structField.Type()); err != nil {
-				return err
+				if rerr := reportRawBindError(coll, tag, pathPrefix, inputFieldName, err); rerr != nil {
+					return rerr
+				}
+				continue
 			} else if ok {
 				if ok := setMultipartFileHeaderTypes(structField, inputFieldName, dataFiles); ok {
 					continue
@@ -362,14 +543,18 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 		// try unmarshalling first, in case we're dealing with an alias to an array type
 		if ok, err := unmarshalInputsToField(fm.fieldKind, inputValue, structField); ok {
 			if err != nil {
-				return fmt.Errorf("%s: %w", inputFieldName, err)
+				if rerr := reportFieldBindError(coll, tag, pathPrefix, inputFieldName, inputValue, err); rerr != nil {
+					return rerr
+				}
 			}
 			continue
 		}
 
 		if ok, err := unmarshalInputToField(fm.fieldKind, inputValue[0], structField, fm.formatTag); ok {
 			if err != nil {
-				return fmt.Errorf("%s: %w", inputFieldName, err)
+				if rerr := reportFieldBindError(coll, tag, pathPrefix, inputFieldName, inputValue, err); rerr != nil {
+					return rerr
+				}
 			}
 			continue
 		}
@@ -387,7 +572,12 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 			slice := reflect.MakeSlice(structField.Type(), numElems, numElems)
 			for j := range numElems {
 				if err := setWithProperType(sliceOf, inputValue[j], slice.Index(j)); err != nil {
-					return fmt.Errorf("%s: %w", inputFieldName, err)
+					if rerr := reportFieldBindError(coll, tag, pathPrefix, inputFieldName, inputValue, err); rerr != nil {
+						return rerr
+					}
+					// Collecting mode records the field once; the partial slice is
+					// only written to the discarded stage. Legacy mode returned above.
+					break
 				}
 			}
 			structField.Set(slice)
@@ -395,7 +585,9 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 		}
 
 		if err := setWithProperType(structFieldKind, inputValue[0], structField); err != nil {
-			return fmt.Errorf("%s: %w", inputFieldName, err)
+			if rerr := reportFieldBindError(coll, tag, pathPrefix, inputFieldName, inputValue, err); rerr != nil {
+				return rerr
+			}
 		}
 	}
 	return nil
