@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 )
 
 // Response wraps an http.ResponseWriter and implements its interface to be used
@@ -26,6 +27,13 @@ type Response struct {
 	Status     int
 	Size       int64
 	Committed  bool
+	// sealed is set once the request processing has reached its single terminal
+	// outcome (the chain and the centralized error handler have finished). Writes
+	// that arrive afterwards, for example from a handler goroutine that outlived
+	// a timeout, are dropped instead of appending to the already committed
+	// response. It is atomic because the sealing goroutine and late writers may
+	// run concurrently.
+	sealed atomic.Bool
 }
 
 // NewResponse creates a new instance of Response.
@@ -48,6 +56,11 @@ func (r *Response) After(fn func()) {
 // WriteHeader(http.StatusOK). Thus explicit calls to WriteHeader are mainly
 // used to send error codes.
 func (r *Response) WriteHeader(code int) {
+	if r.sealed.Load() {
+		// The request already reached its terminal response; a late header
+		// write from an outliving handler goroutine must not change it.
+		return
+	}
 	if r.Committed {
 		r.logger.Error("echo: response already written to client")
 		return
@@ -67,6 +80,12 @@ func (r *Response) WriteHeader(code int) {
 
 // Write writes the data to the connection as part of an HTTP reply.
 func (r *Response) Write(b []byte) (n int, err error) {
+	if r.sealed.Load() {
+		// Drop writes that arrive after the request's single terminal outcome
+		// has been produced. Report the full length so callers (and wrappers
+		// such as compressors) do not treat the suppression as a short write.
+		return len(b), nil
+	}
 	if !r.Committed {
 		if r.Status == 0 {
 			r.Status = http.StatusOK
@@ -81,10 +100,27 @@ func (r *Response) Write(b []byte) (n int, err error) {
 	return
 }
 
+// SealResponse marks the response as finalized. After sealing, header and body
+// writes are discarded. Echo seals the response once the middleware chain and
+// the centralized error handler have completed, so work that outlives the
+// request (for example a handler still running after a timeout) cannot append
+// content to the response the client already received.
+func (r *Response) SealResponse() {
+	r.sealed.Store(true)
+}
+
+// Sealed reports whether the response has been finalized.
+func (r *Response) Sealed() bool {
+	return r.sealed.Load()
+}
+
 // Flush implements the http.Flusher interface to allow an HTTP handler to flush
 // buffered data to the client.
 // See [http.Flusher](https://golang.org/pkg/net/http/#Flusher)
 func (r *Response) Flush() {
+	if r.sealed.Load() {
+		return
+	}
 	if !r.Committed {
 		if !supportsFlush(r.ResponseWriter) {
 			panic(fmt.Errorf("echo: response writer %T does not support flushing (http.Flusher interface)", r.ResponseWriter))
@@ -129,6 +165,7 @@ func (r *Response) reset(w http.ResponseWriter) {
 	r.Size = 0
 	r.Status = http.StatusOK
 	r.Committed = false
+	r.sealed.Store(false)
 }
 
 // UnwrapResponse unwraps given ResponseWriter to return contexts original Echo Response. rw has to implement
@@ -144,6 +181,30 @@ func UnwrapResponse(rw http.ResponseWriter) (*Response, error) {
 		default:
 			return nil, errors.New("ResponseWriter does not implement 'Unwrap() http.ResponseWriter' interface or unwrap to *echo.Response")
 		}
+	}
+}
+
+// responseSealer is implemented by ResponseWriter wrappers that keep their own
+// terminal state and want to stop accepting writes once a request has been
+// finalized (for example the gated writer of the ContextTimeout middleware).
+type responseSealer interface {
+	SealResponse()
+}
+
+// sealResponse finalizes a ResponseWriter chain: every wrapper implementing
+// responseSealer is sealed and the chain is unwrapped through writers that
+// expose Unwrap. The root *Response is sealed as well. It is safe to call with
+// a chain that does not implement any of the optional interfaces.
+func sealResponse(rw http.ResponseWriter) {
+	for rw != nil {
+		if s, ok := rw.(responseSealer); ok {
+			s.SealResponse()
+		}
+		u, ok := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		rw = u.Unwrap()
 	}
 }
 

@@ -867,6 +867,15 @@ func (e *Echo) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	c.Reset(r, w)
 
+	// Finalize the response once the chain and the centralized error handler
+	// have produced the single terminal outcome. Writes from work that outlived
+	// the request (for example a handler still running after a timeout) are then
+	// dropped by the response writer chain instead of appending to the response
+	// the client already received.
+	defer func() {
+		sealResponse(c.response)
+	}()
+
 	// The global (e.chain) and pre-middleware (e.preChain) chains are compiled once in buildRouterChains and
 	// reused here, so no middleware closures are allocated per request.
 	var err error
