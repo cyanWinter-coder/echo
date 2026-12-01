@@ -6,10 +6,12 @@ package echo
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // Router is interface for routing request contexts to registered routes.
@@ -62,19 +64,57 @@ type Routes []RouteInfo
 // DefaultRouter is the registry of all registered routes for an `Echo` instance for
 // request matching and URL path parameter parsing.
 // Note: DefaultRouter is not coroutine-safe. Do not Add/Remove routes after HTTP server has been started with Echo.
+// For concurrent updates use NewConcurrentRouter, which keeps each request on an immutable
+// generation of the routing table.
 type DefaultRouter struct {
-	tree                    *node
+	// snapshot is the current generation of the routing table: the radix tree together with the
+	// route list. A generation is never mutated once published. Add/Remove clone it into a new
+	// generation and atomically swap the pointer, so a request that loaded the snapshot keeps
+	// routing against a complete, consistent table for its whole lifetime.
+	//
+	// The atomic load makes Route() safe to run concurrently with a publishing Add/Remove; only
+	// concurrent writers still need external synchronization, which NewConcurrentRouter provides.
+	snapshot atomic.Pointer[routerSnapshot]
+
 	notFoundHandler         HandlerFunc
 	methodNotAllowedHandler HandlerFunc
 	optionsMethodHandler    HandlerFunc
-	routes                  Routes
-	// maxPathParamsLength tracks highest count of PathValues for all routes.
-	maxPathParamsLength int
 
 	allowOverwritingRoute    bool
 	unescapePathParamValues  bool
 	useEscapedPathForRouting bool
 	autoHandleHEAD           bool
+}
+
+// loadSnapshot returns the currently published generation. The returned pointer is immutable for
+// the caller's whole use: later publications replace it rather than mutate it.
+func (r *DefaultRouter) loadSnapshot() *routerSnapshot { return r.snapshot.Load() }
+
+// publishSnapshot atomically makes next the generation seen by all subsequent requests.
+func (r *DefaultRouter) publishSnapshot(next *routerSnapshot) { r.snapshot.Store(next) }
+
+// routerSnapshot is one immutable generation of the routing table: a radix tree, the registered
+// route list and the largest path-parameter count any route needs. A generation under active
+// routing is never modified, which is what lets a request see either the whole old table or the
+// whole new table, never a half-updated tree.
+type routerSnapshot struct {
+	tree *node
+	// routes is the route list as exposed through Router.Routes. It is kept in the same generation
+	// as the tree so Routes() and Route() describe one consistent table.
+	routes Routes
+	// maxPathParamsLength tracks highest count of PathValues for all routes.
+	maxPathParamsLength int
+}
+
+func newRouterSnapshot() *routerSnapshot {
+	return &routerSnapshot{
+		tree: &node{
+			methods:   new(routeMethods),
+			isLeaf:    true,
+			isHandler: false,
+		},
+		routes: make(Routes, 0),
+	}
 }
 
 // RouterConfig is configuration options for (default) router
@@ -132,13 +172,6 @@ type RouterConfig struct {
 // NewRouter returns a new Router instance.
 func NewRouter(config RouterConfig) *DefaultRouter {
 	r := &DefaultRouter{
-		tree: &node{
-			methods:   new(routeMethods),
-			isLeaf:    true,
-			isHandler: false,
-		},
-		routes: make(Routes, 0),
-
 		allowOverwritingRoute:    config.AllowOverwritingRoute,
 		unescapePathParamValues:  config.UnescapePathParamValues,
 		useEscapedPathForRouting: config.UseEscapedPathForMatching,
@@ -148,6 +181,7 @@ func NewRouter(config RouterConfig) *DefaultRouter {
 		optionsMethodHandler:    optionsMethodHandler,
 		autoHandleHEAD:          config.AutoHandleHEAD,
 	}
+	r.snapshot.Store(newRouterSnapshot())
 	if config.NotFoundHandler != nil {
 		r.notFoundHandler = config.NotFoundHandler
 	}
@@ -384,12 +418,115 @@ func (m *routeMethods) isHandler() bool {
 
 // Routes returns all registered routes
 func (r *DefaultRouter) Routes() Routes {
-	return r.routes
+	return r.loadSnapshot().routes
+}
+
+// beginUpdate clones the current generation into a private one the caller can mutate without
+// affecting any request still routing against the published generation. commit publishes it.
+// Between beginUpdate and commit the change is invisible and can be discarded on error, which is
+// what makes an invalid registration atomic: the previous generation stays fully reachable.
+func (r *DefaultRouter) beginUpdate() *routerSnapshot {
+	return r.loadSnapshot().clone()
+}
+
+func (r *DefaultRouter) commit(next *routerSnapshot) {
+	r.publishSnapshot(next)
+}
+
+// clone returns a deep copy of the generation. Tree nodes and their method records are duplicated
+// so mutations of the copy (node splits, handler removal) can never be observed through the old
+// generation. RouteInfo values are copied as well; handler functions are shared because they are
+// treated as immutable after registration.
+func (s *routerSnapshot) clone() *routerSnapshot {
+	return &routerSnapshot{
+		tree:                s.tree.clone(),
+		routes:              s.routes.Clone(),
+		maxPathParamsLength: s.maxPathParamsLength,
+	}
+}
+
+// clone deep-copies the node and everything reachable below it, reparenting children onto the copy.
+func (n *node) clone() *node {
+	cp := *n
+
+	if n.methods != nil {
+		cp.methods = n.methods.clone()
+	}
+	if len(n.staticChildren) > 0 {
+		cp.staticChildren = make(children, len(n.staticChildren))
+		cp.scLabels = append([]byte(nil), n.scLabels...)
+		for i, child := range n.staticChildren {
+			cc := child.clone()
+			cc.parent = &cp
+			cp.staticChildren[i] = cc
+		}
+	}
+	if n.paramChild != nil {
+		cp.paramChild = n.paramChild.clone()
+		cp.paramChild.parent = &cp
+	}
+	if n.anyChild != nil {
+		cp.anyChild = n.anyChild.clone()
+		cp.anyChild.parent = &cp
+	}
+	return &cp
+}
+
+// clone copies the method records of a node. routeMethod embeds a *RouteInfo, which must not be
+// shared with the old generation: a handler overwrite reuses the node and only swaps its record.
+func (m *routeMethods) clone() *routeMethods {
+	cp := *m
+	if m.anyOther != nil {
+		cp.anyOther = make(map[string]*routeMethod, len(m.anyOther))
+		for method, rm := range m.anyOther {
+			cp.anyOther[method] = copyRouteMethod(rm)
+		}
+	}
+	cp.connect = copyRouteMethod(m.connect)
+	cp.delete = copyRouteMethod(m.delete)
+	cp.get = copyRouteMethod(m.get)
+	cp.head = copyRouteMethod(m.head)
+	cp.options = copyRouteMethod(m.options)
+	cp.patch = copyRouteMethod(m.patch)
+	cp.post = copyRouteMethod(m.post)
+	cp.propfind = copyRouteMethod(m.propfind)
+	cp.put = copyRouteMethod(m.put)
+	cp.trace = copyRouteMethod(m.trace)
+	cp.report = copyRouteMethod(m.report)
+	cp.query = copyRouteMethod(m.query)
+	cp.any = copyRouteMethod(m.any)
+	cp.notFoundHandler = copyRouteMethod(m.notFoundHandler)
+	return &cp
+}
+
+func copyRouteMethod(rm *routeMethod) *routeMethod {
+	if rm == nil {
+		return nil
+	}
+	cp := *rm
+	if rm.RouteInfo != nil {
+		ri := *rm.RouteInfo
+		ri.Parameters = append([]string(nil), rm.RouteInfo.Parameters...)
+		cp.RouteInfo = &ri
+	}
+	cp.orgRouteInfo = rm.orgRouteInfo.Clone()
+	return &cp
 }
 
 // Remove unregisters registered route
 func (r *DefaultRouter) Remove(method string, path string) error {
-	currentNode := r.tree
+	next := r.beginUpdate()
+	if err := next.remove(method, path); err != nil {
+		return err // the cloned generation is simply discarded, the published table is untouched
+	}
+	r.commit(next)
+	return nil
+}
+
+// remove applies the removal to this generation. It mutates s in place; callers operate on a
+// private clone so the failure/error paths cannot leave a published generation half-modified.
+func (s *routerSnapshot) remove(method string, path string) error {
+	currentNode := s.tree
 	if currentNode == nil || (currentNode.isLeaf && !currentNode.isHandler) {
 		return errors.New("router has no routes to remove")
 	}
@@ -435,7 +572,7 @@ func (r *DefaultRouter) Remove(method string, path string) error {
 	}
 
 	rIndex := -1
-	for i, rr := range r.routes {
+	for i, rr := range s.routes {
 		if rr.Method == method && rr.Path == mh.orgRouteInfo.Path {
 			rIndex = i
 			break
@@ -445,7 +582,7 @@ func (r *DefaultRouter) Remove(method string, path string) error {
 		return errors.New("could not find route to remove by given path and method")
 	}
 	nodeToRemove.setHandler(method, nil)
-	r.routes = append(r.routes[:rIndex], r.routes[rIndex+1:]...)
+	s.routes = append(s.routes[:rIndex], s.routes[rIndex+1:]...)
 
 	if !nodeToRemove.isHandler && nodeToRemove.isLeaf {
 		// TODO: if !nodeToRemove.isLeaf and has at least 2 children merge paths for remaining nodes?
@@ -507,6 +644,12 @@ func newAddRouteError(route Route, err error) *AddRouteError {
 }
 
 // Add registers a new route for method and path with matching handler.
+//
+// The registration is atomic: path syntax and duplicate-route checks run before the tree is
+// touched, and all structural changes are applied to a private clone of the current generation.
+// Only when every insert succeeded is the new generation published. An invalid route therefore
+// returns an error (with the offending position) and leaves the previously reachable table, and
+// any request in flight, completely untouched.
 func (r *DefaultRouter) Add(route Route) (RouteInfo, error) {
 	allowOverwritingRoute := r.allowOverwritingRoute || route.allowOverwrite
 
@@ -524,14 +667,21 @@ func (r *DefaultRouter) Add(route Route) (RouteInfo, error) {
 	method := route.Method
 	path := normalizePathSlash(route.Path)
 
-	h := applyMiddleware(route.Handler, route.Middlewares...)
+	// Validate syntax against the normalized path before cloning the generation. This is where an
+	// illegal parameter name is rejected with its exact position.
+	if err := validateRoutePath(path); err != nil {
+		return RouteInfo{}, newAddRouteError(route, err)
+	}
+
 	if !allowOverwritingRoute {
-		for _, rr := range r.routes {
+		for _, rr := range r.loadSnapshot().routes {
 			if route.Method == rr.Method && route.Path == rr.Path {
 				return RouteInfo{}, newAddRouteError(route, errors.New("adding duplicate route (same method+path) is not allowed"))
 			}
 		}
 	}
+
+	h := applyMiddleware(route.Handler, route.Middlewares...)
 	var headH HandlerFunc
 	if r.autoHandleHEAD && method == http.MethodGet {
 		headH = wrapHeadHandler(h)
@@ -556,6 +706,30 @@ func (r *DefaultRouter) Add(route Route) (RouteInfo, error) {
 	}
 	partial := routeMethod{RouteInfo: &RouteInfo{Method: method}}
 	treePath, paramMarkers := routeTreePath(parts)
+
+	// Build the new generation on a private clone. Nothing here is visible until commit, so a
+	// panic inside insert (defensive guard against malformed tree input) still cannot strand the
+	// published generation in a half-modified state.
+	next := r.beginUpdate()
+	if err := next.add(parts, treePath, paramMarkers, method, rm, partial); err != nil {
+		return RouteInfo{}, newAddRouteError(route, err)
+	}
+	next.storeRouteInfo(ri)
+	r.commit(next)
+
+	return ri, nil
+}
+
+// add inserts the nodes of one route into a private generation. The tree work is isolated in one
+// method so Add can translate an unexpected failure into an ordinary error instead of leaving the
+// router with partial nodes.
+func (s *routerSnapshot) add(parts []routePathPart, treePath string, paramMarkers []int, method string, rm, partial routeMethod) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("failed to insert route %q: %v", rm.Path, recovered)
+		}
+	}()
+
 	pathEnd := 0
 addParts:
 	for i, part := range parts {
@@ -563,27 +737,24 @@ addParts:
 		case staticKind:
 			pathEnd += len(part.value)
 			if i == len(parts)-1 {
-				r.insert(staticKind, treePath[:pathEnd], method, rm, paramMarkers)
+				s.insert(staticKind, treePath[:pathEnd], method, rm, paramMarkers)
 			}
 		case paramKind:
-			r.insert(staticKind, treePath[:pathEnd], method, partial, paramMarkers)
+			s.insert(staticKind, treePath[:pathEnd], method, partial, paramMarkers)
 			pathEnd++
 			if i == len(parts)-1 {
-				r.insert(paramKind, treePath[:pathEnd], method, rm, paramMarkers)
+				s.insert(paramKind, treePath[:pathEnd], method, rm, paramMarkers)
 			} else {
-				r.insert(paramKind, treePath[:pathEnd], method, partial, paramMarkers)
+				s.insert(paramKind, treePath[:pathEnd], method, partial, paramMarkers)
 			}
 		case anyKind:
-			r.insert(staticKind, treePath[:pathEnd], method, partial, paramMarkers)
+			s.insert(staticKind, treePath[:pathEnd], method, partial, paramMarkers)
 			pathEnd++
-			r.insert(anyKind, treePath[:pathEnd], method, rm, paramMarkers)
+			s.insert(anyKind, treePath[:pathEnd], method, rm, paramMarkers)
 			break addParts
 		}
 	}
-
-	r.storeRouteInfo(ri)
-
-	return ri, nil
+	return nil
 }
 
 func normalizePathSlash(path string) string {
@@ -595,21 +766,27 @@ func normalizePathSlash(path string) string {
 	return path
 }
 
-func (r *DefaultRouter) storeRouteInfo(ri RouteInfo) {
-	for i, rr := range r.routes {
+func (s *routerSnapshot) storeRouteInfo(ri RouteInfo) {
+	for i, rr := range s.routes {
 		if ri.Method == rr.Method && ri.Path == rr.Path {
-			r.routes[i] = ri
+			s.routes[i] = ri
 			return
 		}
 	}
-	r.routes = append(r.routes, ri)
+	s.routes = append(s.routes, ri)
 }
 
-func (r *DefaultRouter) insert(t kind, path string, method string, ri routeMethod, paramMarkers []int) {
-	if len(ri.Parameters) > r.maxPathParamsLength {
-		r.maxPathParamsLength = len(ri.Parameters)
+func (s *routerSnapshot) insert(t kind, path string, method string, ri routeMethod, paramMarkers []int) {
+	if path == "" {
+		// defensive guard: an empty insert path has no first byte to label a node with and would
+		// panic deep in the tree walk. Validation upstream rejects the patterns that produce one,
+		// so reaching here means a bug rather than user input; fail the registration atomically.
+		panic("router: cannot insert node with empty path")
 	}
-	currentNode := r.tree // Current node as root
+	if len(ri.Parameters) > s.maxPathParamsLength {
+		s.maxPathParamsLength = len(ri.Parameters)
+	}
+	currentNode := s.tree // Current node as root
 	search := path
 	searchOffset := 0
 
@@ -918,12 +1095,17 @@ var optionsMethodHandler = func(c *Context) error {
 // - Reset it `Context#Reset()`
 // - Return it `Echo#ReleaseContext()`.
 func (r *DefaultRouter) Route(c *Context) HandlerFunc {
+	// Pin one generation for the whole lookup. Even if another goroutine publishes a new table
+	// while this request is in flight, every node, method record and param count below comes from
+	// the same snapshot: the request is served entirely by the old table or entirely by the new
+	// one, never by a mixture of the two.
+	snap := r.loadSnapshot()
 	pathValues := c.PathValues()
-	if cap(pathValues) < r.maxPathParamsLength {
+	if cap(pathValues) < snap.maxPathParamsLength {
 		// The Context has less capacity than this router's routes need, for example because it was created before a
 		// route with more params was added. Grow its PathValues at full length so values can be set by index below. The
 		// Context keeps the new slice, so later requests do not grow it again unless a route with more params is added.
-		*c.pathValues = make(PathValues, r.maxPathParamsLength)
+		*c.pathValues = make(PathValues, snap.maxPathParamsLength)
 		pathValues = *c.pathValues
 	} else {
 		pathValues = pathValues[0:cap(pathValues)] // resize slice to maximum capacity so we can index set values
@@ -939,7 +1121,7 @@ func (r *DefaultRouter) Route(c *Context) HandlerFunc {
 		path = req.URL.RawPath
 	}
 	var (
-		currentNode           = r.tree // root as current node
+		currentNode           = snap.tree // root as current node
 		previousBestMatchNode *node
 		matchedRouteMethod    *routeMethod
 		// search stores the remaining path to check for match. By each iteration we move from start of path to end of the path
