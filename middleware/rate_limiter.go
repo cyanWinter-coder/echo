@@ -4,6 +4,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -32,6 +33,20 @@ type RateLimiterStore interface {
 // headers such as Retry-After or X-RateLimit-* on the allow/deny decision.
 type RateLimiterStoreContext interface {
 	AllowContext(c *echo.Context, identifier string) (bool, error)
+}
+
+// RateLimiterStoreWaiter is an optional interface a RateLimiterStore may implement.
+// When the configured store implements it, the rate limiter calls WaitContext
+// (with the request context) instead of Allow or AllowContext, letting the store
+// wait for a permit to become available instead of denying immediately.
+//
+// The wait must be cancellable through the request context: when the request is
+// canceled or exceeds its deadline while waiting, the store must release any
+// reserved permit and report the context error, so that the middleware can stop
+// the request without calling the handler. A store that has no wait budget
+// configured should fall back to its non-blocking Allow/AllowContext behavior.
+type RateLimiterStoreWaiter interface {
+	WaitContext(c *echo.Context, identifier string) (bool, error)
 }
 
 // RateLimiterConfig defines the configuration for the rate limiter
@@ -153,10 +168,19 @@ func (config RateLimiterConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 
 			var allow bool
 			var allowErr error
-			if sc, ok := config.Store.(RateLimiterStoreContext); ok {
+			if ws, ok := config.Store.(RateLimiterStoreWaiter); ok {
+				allow, allowErr = ws.WaitContext(c, identifier)
+			} else if sc, ok := config.Store.(RateLimiterStoreContext); ok {
 				allow, allowErr = sc.AllowContext(c, identifier)
 			} else {
 				allow, allowErr = config.Store.Allow(identifier)
+			}
+			// If the request was canceled or ran past its deadline while the store
+			// decided (e.g. while waiting for a permit), do not call the handler.
+			// Surface the cancellation so upstream middleware such as ContextTimeout
+			// can translate it into the timeout response.
+			if err := c.Request().Context().Err(); err != nil {
+				return err
 			}
 			if !allow {
 				return config.DenyHandler(c, identifier, allowErr)
@@ -173,6 +197,7 @@ type RateLimiterMemoryStore struct {
 	rate        float64 // for more info check out Limiter docs - https://pkg.go.dev/golang.org/x/time/rate#Limit
 	burst       int
 	expiresIn   time.Duration
+	maxWait     time.Duration
 	lastCleanup time.Time
 
 	timeNow func() time.Time
@@ -228,6 +253,7 @@ func NewRateLimiterMemoryStoreWithConfig(config RateLimiterMemoryStoreConfig) (s
 	store.rate = config.Rate
 	store.burst = config.Burst
 	store.expiresIn = config.ExpiresIn
+	store.maxWait = config.MaxWait
 	if config.ExpiresIn == 0 {
 		store.expiresIn = DefaultRateLimiterMemoryStoreConfig.ExpiresIn
 	}
@@ -245,6 +271,12 @@ type RateLimiterMemoryStoreConfig struct {
 	Rate      float64       // Rate of requests allowed to pass as req/s. For more info check out Limiter docs - https://pkg.go.dev/golang.org/x/time/rate#Limit.
 	Burst     int           // Burst is maximum number of requests to pass at the same moment. It additionally allows a number of requests to pass when rate limit is reached.
 	ExpiresIn time.Duration // ExpiresIn is the duration after that a rate limiter is cleaned up
+	// MaxWait is the maximum duration a request may wait for a permit once the
+	// rate limit is reached. When zero (the default), requests are denied
+	// immediately instead of waiting. While waiting, the request context remains
+	// in control: a canceled or timed-out request releases its reservation and is
+	// reported as canceled rather than denied.
+	MaxWait time.Duration
 }
 
 // DefaultRateLimiterMemoryStoreConfig provides default configuration values for RateLimiterMemoryStore
@@ -266,22 +298,81 @@ func (store *RateLimiterMemoryStore) AllowContext(c *echo.Context, identifier st
 	return allowed, nil
 }
 
+// WaitContext implements RateLimiterStoreWaiter. When MaxWait is not configured it
+// behaves exactly like AllowContext (non-blocking). Otherwise it waits, up to
+// MaxWait and bounded by the request context, for a permit to become available:
+//   - permit acquired: (true, nil)
+//   - MaxWait exhausted: (false, err) — a denial, handled by DenyHandler
+//   - request context canceled or timed out (including when the remaining request
+//     deadline is too short for the required wait): (false, ctx.Err()) — no permit
+//     is held and the middleware stops the request without calling the handler
+//
+// Acquired and denied decisions set the X-RateLimit-* (and Retry-After when
+// denied) response headers, making the outcome observable to the client.
+func (store *RateLimiterMemoryStore) WaitContext(c *echo.Context, identifier string) (bool, error) {
+	if store.maxWait <= 0 {
+		return store.AllowContext(c, identifier)
+	}
+	limiter := store.visitor(identifier).Limiter
+	reqCtx := c.Request().Context()
+	ctx, cancel := context.WithTimeout(reqCtx, store.maxWait)
+	defer cancel()
+	err := limiter.WaitN(ctx, 1)
+	allowed := err == nil
+	if allowed {
+		store.setRateLimitHeaders(c, limiter, true)
+		return true, nil
+	}
+	if reqErr := reqCtx.Err(); reqErr != nil {
+		// The request itself was canceled or exceeded its deadline while waiting;
+		// WaitN has released the reservation. Report the cancellation rather than
+		// a denial so the request is stopped without reaching the handler.
+		return false, reqErr
+	}
+	if deadline, ok := reqCtx.Deadline(); ok && limiter.Burst() >= 1 &&
+		!deadline.After(time.Now().Add(store.maxWait)) {
+		// The request's own deadline is what bounded the wait: it cannot be served
+		// before it times out. No permit is held (the reservation was refused), so
+		// wait out the request context and report the cancellation instead of a
+		// denial, keeping the timeout response semantics for the request.
+		<-reqCtx.Done()
+		return false, reqCtx.Err()
+	}
+	// The configured wait budget ran out: deny the request.
+	store.setRateLimitHeaders(c, limiter, false)
+	return false, err
+}
+
 func (store *RateLimiterMemoryStore) allow(identifier string) (*rate.Limiter, bool) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 
+	now := store.timeNow()
+	limiter := store.visitorLocked(identifier, now)
+	return limiter.Limiter, limiter.AllowN(now, 1)
+}
+
+// visitor returns the visitor for identifier, creating it on first use, and runs
+// the periodic cleanup of stale visitors.
+func (store *RateLimiterMemoryStore) visitor(identifier string) *Visitor {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	return store.visitorLocked(identifier, store.timeNow())
+}
+
+// visitorLocked is visitor; the caller must hold store.mutex.
+func (store *RateLimiterMemoryStore) visitorLocked(identifier string, now time.Time) *Visitor {
 	limiter, exists := store.visitors[identifier]
 	if !exists {
 		limiter = new(Visitor)
 		limiter.Limiter = rate.NewLimiter(rate.Limit(store.rate), store.burst)
 		store.visitors[identifier] = limiter
 	}
-	now := store.timeNow()
 	limiter.lastSeen = now
 	if now.Sub(store.lastCleanup) > store.expiresIn {
 		store.cleanupStaleVisitors(now)
 	}
-	return limiter.Limiter, limiter.AllowN(now, 1)
+	return limiter
 }
 
 func (store *RateLimiterMemoryStore) setRateLimitHeaders(c *echo.Context, limiter *rate.Limiter, allowed bool) {

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Enhancements**
+
+* **Rate limiter waiting:** stores may implement the new optional `RateLimiterStoreWaiter` interface (`WaitContext`) to wait for a permit instead of denying immediately. The built-in memory store supports it via `RateLimiterMemoryStoreConfig.MaxWait` (zero keeps the previous non-blocking behavior). The wait is cancellable through the request context: a request that is canceled or exceeds its deadline while waiting releases its reservation, is reported with the context error instead of a denial, and never reaches the handler — so stacking `ContextTimeout` outside the rate limiter still produces the timeout response (503) instead of `429`. The rate limiter also no longer calls the handler when the request context is already done after the store decision, regardless of the store used.
+
+**Fixes**
+
+* **Rate limiter:** a request whose context was canceled or timed out while the store decided (for example while waiting for a permit) no longer calls the handler; the context error is returned for upstream middleware to translate.
+
+No dependency or minimum Go-version changes.
+
 ## v5.4.7 - 2026-11-20
 
 **Security**

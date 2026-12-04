@@ -145,3 +145,76 @@ func TestProxyIdentityWebSocketConnectionHeader(t *testing.T) {
 		t.Fatal("upstream did not receive the upgrade")
 	}
 }
+
+// Reloading the balancer (removing/adding targets) affects only new requests:
+// a request already in flight keeps the target and the client identity that
+// were captured when it entered the middleware.
+func TestProxyReloadDoesNotChangeInFlightIdentity(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	upstreamA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.Header().Set("X-Upstream", "A")
+		_ = json.NewEncoder(w).Encode(r.Header.Values(echo.HeaderXRealIP))
+	}))
+	defer upstreamA.Close()
+	upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream", "B")
+		_ = json.NewEncoder(w).Encode(r.Header.Values(echo.HeaderXRealIP))
+	}))
+	defer upstreamB.Close()
+	urlA, err := url.Parse(upstreamA.URL)
+	require.NoError(t, err)
+	urlB, err := url.Parse(upstreamB.URL)
+	require.NoError(t, err)
+
+	balancer := NewRoundRobinBalancer([]*ProxyTarget{{Name: "a", URL: urlA}})
+	e := echo.New()
+	e.Use(ProxyWithConfig(ProxyConfig{Balancer: balancer}))
+
+	type result struct {
+		upstream string
+		identity []string
+		code     int
+	}
+	call := func(remoteAddr string) result {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		var identity []string
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &identity))
+		return result{upstream: rec.Header().Get("X-Upstream"), identity: identity, code: rec.Code}
+	}
+
+	first := make(chan result, 1)
+	go func() { first <- call("198.51.100.10:1234") }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not reach upstream A")
+	}
+
+	// Reload the balancer while the first request is in flight.
+	require.True(t, balancer.RemoveTarget("a"))
+	require.True(t, balancer.AddTarget(&ProxyTarget{Name: "b", URL: urlB}))
+
+	// New requests use the reloaded target set.
+	second := call("198.51.100.20:1234")
+	require.Equal(t, http.StatusOK, second.code)
+	require.Equal(t, "B", second.upstream)
+	require.Equal(t, []string{"198.51.100.20"}, second.identity)
+
+	// The in-flight request completes against the original target with the
+	// identity captured when it entered.
+	close(release)
+	select {
+	case res := <-first:
+		require.Equal(t, http.StatusOK, res.code)
+		require.Equal(t, "A", res.upstream)
+		require.Equal(t, []string{"198.51.100.10"}, res.identity)
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight request did not complete")
+	}
+}
