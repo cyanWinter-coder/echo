@@ -19,6 +19,13 @@ type Route struct {
 	Path   string
 	Name   string
 
+	// Host optionally scopes the route to requests whose Host header (the exact
+	// value including an optional port) equals Host. An empty Host registers the
+	// route in the default host table, which also serves requests whose host has
+	// no host-scoped routes. Routes with the same method and path but different
+	// hosts are independent and do not conflict.
+	Host string
+
 	// HandlerFunc is a function that handles HTTP requests. This could be left nil when the Router implementation allows
 	// fallback to default/global handlers in certain situations.
 	Handler     HandlerFunc
@@ -39,6 +46,7 @@ func (r Route) ToRouteInfo(params []string) RouteInfo {
 	return RouteInfo{
 		Method:     r.Method,
 		Path:       r.Path,
+		Host:       r.Host,
 		Parameters: append([]string(nil), params...),
 		Name:       name,
 	}
@@ -59,9 +67,12 @@ func (r Route) WithPrefix(pathPrefix string, middlewares []MiddlewareFunc) Route
 
 // RouteInfo contains information about registered Route.
 type RouteInfo struct {
-	Name       string
-	Method     string
-	Path       string
+	Name   string
+	Method string
+	Path   string
+	// Host is the host scope the route was registered for; empty means the
+	// default host table.
+	Host       string
 	Parameters []string
 
 	// NOTE: handler and middlewares are not exposed because handler could be already wrapping middlewares. Therefore,
@@ -75,6 +86,7 @@ func (r RouteInfo) Clone() RouteInfo {
 		Name:       r.Name,
 		Method:     r.Method,
 		Path:       r.Path,
+		Host:       r.Host,
 		Parameters: append([]string(nil), r.Parameters...),
 	}
 }

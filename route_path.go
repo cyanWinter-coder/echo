@@ -3,7 +3,11 @@
 
 package echo
 
-import "strings"
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
 
 // routePathPart is one parsed piece of a route pattern. A backslash before a
 // colon makes the colon static. After a parameter name it starts an inline verb
@@ -11,6 +15,41 @@ import "strings"
 type routePathPart struct {
 	kind  kind
 	value string
+}
+
+// validateRoutePath checks the route syntax before the radix tree is touched so that an invalid
+// registration fails atomically: no node is created and an already published router generation is
+// left unchanged. Positions in error messages are 1-based byte offsets into path, matching what a
+// user sees when reading the pattern.
+//
+// The rule is that a parameter (':') must have a non-empty name. A bare ':' or a ':' ending the
+// path segment ("/:" or "/users/:") currently produces a node with no label and, combined with the
+// rest of the tree, can panic inside node insertion while leaving the nodes inserted so far in
+// place; it is rejected here with the exact position instead.
+//
+// Wildcards ('*') are deliberately not position-checked: a '*' followed by more text
+// ("/a/*/b") is accepted historically and behaves as a trailing catch-all, so rejecting it would
+// break existing routes.
+func validateRoutePath(path string) error {
+	for i := 0; i < len(path); {
+		switch {
+		case isEscapedColon(path, i):
+			i += 2 // an escaped colon is static text, never the start of a parameter
+		case path[i] == paramLabel:
+			// find the end of the parameter name (next slash or end of pattern)
+			end := i + 1
+			for end < len(path) && path[end] != '/' {
+				end++
+			}
+			if end == i+1 {
+				return errors.New("invalid route path: parameter name is empty at position " + strconv.Itoa(i+1) + " (path: " + path + ")")
+			}
+			i = end
+		default:
+			i++
+		}
+	}
+	return nil
 }
 
 func parseRoutePath(path string) []routePathPart {

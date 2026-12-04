@@ -116,6 +116,10 @@ type Echo struct {
 	noGroupAutoRegisterRoutes bool
 
 	enablePathUnescapingStaticFiles bool
+
+	// routeBatchStore coordinates idempotent keyed batch registrations (Echo.RegisterRouteBatch).
+	// Initialized by New; nil is lazily replaced for zero-value Echo instances.
+	routeBatchStore RouteBatchStore
 }
 
 // JSONSerializer is the interface that encodes and decodes JSON to and from interfaces.
@@ -186,7 +190,6 @@ const (
 	// RouteAny is a special method type that matches any HTTP method in request. Any has lower
 	// priority that other methods that have been registered with Router to that path.
 	RouteAny = "echo_route_any"
-
 )
 
 // Headers
@@ -407,6 +410,7 @@ func New() *Echo {
 		Binder:             &DefaultBinder{},
 		JSONSerializer:     &DefaultJSONSerializer{},
 		formParseMaxMemory: defaultMemory,
+		routeBatchStore:    NewMemoryRouteBatchStore(),
 	}
 
 	e.serveHTTPFunc = e.serveHTTP
