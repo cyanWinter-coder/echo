@@ -7,7 +7,6 @@ import (
 	"encoding"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"mime/multipart"
 	"net/http"
 	"reflect"
@@ -231,8 +230,21 @@ func bindMetaFor(typ reflect.Type) *bindStructMeta {
 	return meta
 }
 
-// bindData will bind data ONLY fields in destination struct that have EXPLICIT tag
+// bindData will bind data ONLY fields in destination struct that have EXPLICIT tag.
+// It keeps the historic first-error semantics for the default binder: the first
+// field failure aborts the source and is returned immediately. The atomic binder
+// calls bindDataCollecting instead, which gathers every field failure.
 func bindData(destination any, data map[string][]string, tag string, dataFiles map[string][]*multipart.FileHeader) error {
+	return bindDataCollecting(destination, data, tag, dataFiles, nil)
+}
+
+// bindDataCollecting binds the same way as bindData but, when collector is not
+// nil, records every field error into it and keeps going instead of returning
+// the first failure. A nil collector restores the original abort-on-first-error
+// behavior. Structural errors that make further binding meaningless (wrong
+// destination kind, unsupported map values, invalid tag placement) still return
+// immediately regardless of the collector.
+func bindDataCollecting(destination any, data map[string][]string, tag string, dataFiles map[string][]*multipart.FileHeader, collector *[]error) error {
 	if destination == nil || (len(data) == 0 && len(dataFiles) == 0) {
 		return nil
 	}
@@ -308,7 +320,7 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 			// If tag is nil, we inspect if the field is a not BindUnmarshaler struct and try to bind data into it (might contain fields with tags).
 			// structs that implement BindUnmarshaler are bound only when they have explicit tag
 			if _, ok := structField.Addr().Interface().(BindUnmarshaler); !ok && structFieldKind == reflect.Struct {
-				if err := bindData(structField.Addr().Interface(), data, tag, dataFiles); err != nil {
+				if err := bindDataCollecting(structField.Addr().Interface(), data, tag, dataFiles, collector); err != nil {
 					return err
 				}
 			}
@@ -362,14 +374,18 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 		// try unmarshalling first, in case we're dealing with an alias to an array type
 		if ok, err := unmarshalInputsToField(fm.fieldKind, inputValue, structField); ok {
 			if err != nil {
-				return fmt.Errorf("%s: %w", inputFieldName, err)
+				if fail := collectOrReturn(collector, &bindFieldError{field: inputFieldName, cause: err}); fail != nil {
+					return fail
+				}
 			}
 			continue
 		}
 
 		if ok, err := unmarshalInputToField(fm.fieldKind, inputValue[0], structField, fm.formatTag); ok {
 			if err != nil {
-				return fmt.Errorf("%s: %w", inputFieldName, err)
+				if fail := collectOrReturn(collector, &bindFieldError{field: inputFieldName, cause: err}); fail != nil {
+					return fail
+				}
 			}
 			continue
 		}
@@ -385,19 +401,40 @@ func bindData(destination any, data map[string][]string, tag string, dataFiles m
 			sliceOf := structField.Type().Elem().Kind()
 			numElems := len(inputValue)
 			slice := reflect.MakeSlice(structField.Type(), numElems, numElems)
+			var sliceErr error
 			for j := range numElems {
 				if err := setWithProperType(sliceOf, inputValue[j], slice.Index(j)); err != nil {
-					return fmt.Errorf("%s: %w", inputFieldName, err)
+					sliceErr = &bindFieldError{field: inputFieldName, cause: err}
+					break
 				}
+			}
+			if sliceErr != nil {
+				if fail := collectOrReturn(collector, sliceErr); fail != nil {
+					return fail
+				}
+				continue
 			}
 			structField.Set(slice)
 			continue
 		}
 
 		if err := setWithProperType(structFieldKind, inputValue[0], structField); err != nil {
-			return fmt.Errorf("%s: %w", inputFieldName, err)
+			if fail := collectOrReturn(collector, &bindFieldError{field: inputFieldName, cause: err}); fail != nil {
+				return fail
+			}
 		}
 	}
+	return nil
+}
+
+// collectOrReturn implements the two modes of bindDataCollecting: with a
+// collector it accumulates the error and returns nil so binding continues;
+// without one it returns the error unchanged, preserving first-error abort.
+func collectOrReturn(collector *[]error, err error) error {
+	if collector == nil {
+		return err
+	}
+	*collector = append(*collector, err)
 	return nil
 }
 
