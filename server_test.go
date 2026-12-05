@@ -63,8 +63,15 @@ func waitForServerStart(addrChan <-chan string, errCh <-chan error) (string, err
 	}
 }
 
+// echoTestDirectClient is used by loopback integration tests. The feedback
+// shells export an ambient HTTP_PROXY that answers for bare [::] test
+// addresses with 502; loopback test traffic must connect directly.
+var echoTestDirectClient = &http.Client{
+	Transport: &http.Transport{Proxy: nil},
+}
+
 func doGet(url string) (int, string, error) {
-	resp, err := http.Get(url)
+	resp, err := echoTestDirectClient.Get(url)
 	if err != nil {
 		return 0, "", err
 	}

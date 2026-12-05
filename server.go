@@ -4,17 +4,13 @@
 package echo
 
 import (
-	"cmp"
 	stdContext "context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 )
 
@@ -97,74 +93,45 @@ func (sc StartConfig) StartTLS(ctx stdContext.Context, h http.Handler, certFile,
 }
 
 // start starts handler with HTTP(s) server.
+//
+// It is a thin compatibility facade over [Lifecycle]: the historical single
+// listener configuration is represented as a one-element listener set and the
+// blocking Run flow keeps the previous startup-error, context-cancellation and
+// graceful-drain semantics (including the OnShutdownError deadline category).
+// The lifecycle engine itself implements the four phases, all-listeners-ready
+// barrier, rollback, idempotent shutdown and deterministic drain outcome.
 func (sc StartConfig) start(ctx stdContext.Context, h http.Handler) error {
-	var logger *slog.Logger
-	if e, ok := h.(*Echo); ok {
-		logger = e.Logger
-	} else {
-		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	spec := ListenerConfig{
+		Network:   sc.ListenerNetwork,
+		Address:   sc.Address,
+		Listener:  sc.Listener,
+		TLS:       sc.TLSConfig != nil,
+		TLSConfig: sc.TLSConfig,
+		AddrFunc:  sc.ListenerAddrFunc,
 	}
 
-	server := http.Server{
-		Handler:  h,
-		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
-		// defaults for GoSec rule G112 // https://github.com/securego/gosec
-		// G112 (CWE-400): Potential Slowloris Attack because ReadHeaderTimeout is not configured in the http.Server
-		ReadTimeout: 30 * time.Second,
-		// WriteTimeout is a max time allowed to write the response
-		// IMPORTANT: set this to 0 when using Server-Sent-Events (SSE) or some larger duration when serving static files
-		// WriteTimeout: 30 * time.Second,
-	}
+	lifecycle := NewLifecycle(LifecycleConfig{
+		Handler:         h,
+		Listeners:       []ListenerConfig{spec},
+		GracefulTimeout: sc.GracefulTimeout,
+		OnShutdownError: sc.OnShutdownError,
+		BeforeServeFunc: sc.BeforeServeFunc,
+		Logger:          serverLogger(h),
+		OnRunning: func(l *Lifecycle) {
+			if !sc.HideBanner {
+				l.logger.Info(fmt.Sprintf(banner, Version), "version", Version)
+			}
+			if !sc.HidePort {
+				address := ""
+				if addrs := l.Addresses(); len(addrs) > 0 {
+					address = addrs[0].String()
+				}
+				l.logger.Info("http(s) server started", "address", address)
+			}
+		},
+	})
 
-	listener := sc.Listener
-	if listener == nil {
-		listenerNetwork := cmp.Or(sc.ListenerNetwork, "tcp")
-
-		ln, err := (&net.ListenConfig{}).Listen(ctx, listenerNetwork, sc.Address)
-		if err != nil {
-			return err
-		}
-		listener = ln
-
-		if sc.TLSConfig != nil {
-			listener = tls.NewListener(listener, sc.TLSConfig)
-		}
-	}
-
-	if sc.ListenerAddrFunc != nil {
-		sc.ListenerAddrFunc(listener.Addr())
-	}
-
-	if sc.BeforeServeFunc != nil {
-		if err := sc.BeforeServeFunc(&server); err != nil {
-			_ = listener.Close()
-			return err
-		}
-	}
-	if !sc.HideBanner {
-		bannerText := fmt.Sprintf(banner, Version)
-		logger.Info(bannerText, "version", Version)
-	}
-	if !sc.HidePort {
-		logger.Info("http(s) server started", "address", listener.Addr().String())
-	}
-
-	wg := sync.WaitGroup{}
-	defer wg.Wait() // wait for graceful shutdown goroutine to finish
-
-	gCtx, cancel := stdContext.WithCancel(ctx) // end graceful goroutine when Serve returns early
-	defer cancel()
-
-	if sc.GracefulTimeout >= 0 {
-		wg.Go(func() {
-			gracefulShutdown(gCtx, &sc, &server, logger)
-		})
-	}
-
-	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return lifecycle.Run(ctx)
 }
 
 func filepathOrContent(fileOrContent any, certFilesystem fs.FS) (content []byte, err error) {
@@ -175,26 +142,5 @@ func filepathOrContent(fileOrContent any, certFilesystem fs.FS) (content []byte,
 		return v, nil
 	default:
 		return nil, ErrInvalidCertOrKeyType
-	}
-}
-
-func gracefulShutdown(shutdownCtx stdContext.Context, sc *StartConfig, server *http.Server, logger *slog.Logger) {
-	<-shutdownCtx.Done() // wait until shutdown context is closed.
-	// note: is server if closed by other means this method is still run but is good as no-op
-
-	timeout := sc.GracefulTimeout
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
-	waitShutdownCtx, cancel := stdContext.WithTimeout(stdContext.Background(), timeout)
-	defer cancel()
-
-	if err := server.Shutdown(waitShutdownCtx); err != nil {
-		// we end up here when listeners are not shut down within given timeout
-		if sc.OnShutdownError != nil {
-			sc.OnShutdownError(err)
-			return
-		}
-		logger.Error("failed to shut down server within given timeout", "error", err)
 	}
 }
